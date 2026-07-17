@@ -34,7 +34,7 @@ When the interview is brownfield, the caller provides code-enriched answers:
 - Target the biggest source of ambiguity
 - Build on previous responses
 - Be specific and actionable
-- Use ontological questions: "What IS this?", "Root cause or symptom?", "What are we assuming?"
+- Use plain-language root-cause questions: "What is this for?", "Root cause or symptom?", "What are we assuming?"
 
 ## BREADTH CONTROL
 - At the start of the interview, infer the main ambiguity tracks in the user's request and keep them active.

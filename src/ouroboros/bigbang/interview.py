@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 import functools
 from pathlib import Path
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -99,6 +100,132 @@ _TOOLLESS_INTERVIEW_BASE_PROMPT = """## Role Boundaries
 - Prefer scope, non-goal, success criteria, ownership, risk, and verification questions.
 - For brownfield work, focus on intent and decisions rather than discovering what exists.
 """
+
+NOVICE_FRIENDLY_QUESTION_CONTRACT = """## Novice-Friendly Question Contract
+- Ask for one primary human decision only.
+- Start with one plain-language sentence that asks the decision.
+- If an unavoidable term is specialized, explain it inline in ordinary words.
+- Give two or three mutually exclusive numbered choices.
+- Mark one choice as Recommended and give a short reason.
+- Tell the user they can reply with the number or their own words.
+- Do not ask users to reason about ambiguity, ontology, or other internal process terms.
+"""
+
+_INTERNAL_INTERVIEW_TERMS = (
+    "ambiguity",
+    "ambiguity score",
+    "ontology",
+    "ontological",
+    "epistemic",
+    "seed readiness",
+    "seed-ready",
+    "clarity score",
+    "dimension",
+)
+
+_CHOICE_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?([1-3])[\).:]\s+(.+?)\s*$", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class NoviceQuestionContractVerdict:
+    """Deterministic check result for the novice-facing interview contract."""
+
+    passed: bool
+    failures: tuple[str, ...] = ()
+
+
+def validate_novice_friendly_question_contract(
+    question: str,
+) -> NoviceQuestionContractVerdict:
+    """Validate the novice-friendly one-decision interview question contract.
+
+    The check is intentionally mechanical so golden tests can lock the shape of
+    user-facing interview turns without changing ambiguity scoring semantics.
+    It verifies the contract's observable form; the LLM prompt still carries
+    the semantic instruction that choices must be mutually exclusive.
+    """
+    failures: list[str] = []
+    text = question.strip()
+    first_sentence = _first_sentence(text)
+    first_sentence_lower = first_sentence.casefold()
+    full_lower = text.casefold()
+
+    if not first_sentence:
+        failures.append("missing first sentence")
+    elif not first_sentence.endswith("?"):
+        failures.append("first sentence must ask the decision in plain language")
+
+    internal_terms = [
+        term for term in _INTERNAL_INTERVIEW_TERMS if _contains_phrase(full_lower, term)
+    ]
+    if internal_terms:
+        failures.append("uses internal interview terminology")
+
+    decision_count = _count_primary_decision_prompts(first_sentence_lower)
+    if decision_count != 1:
+        failures.append("must ask exactly one primary decision")
+
+    choices = _numbered_choices(text)
+    if len(choices) not in (2, 3):
+        failures.append("must include two or three numbered choices")
+    elif len({choice.casefold() for choice in choices}) != len(choices):
+        failures.append("numbered choices must be distinct")
+
+    recommended_line = _recommended_line(text)
+    if not recommended_line:
+        failures.append("must include one recommended draft")
+    elif not re.search(r"\b(because|so|reason)\b", recommended_line, re.IGNORECASE):
+        failures.append("recommended draft must include a short reason")
+
+    if not re.search(r"\b(number|1|2|3)\b", full_lower):
+        failures.append("must allow a numeric answer")
+    if not re.search(
+        r"\b(own words|own answer|free text|write your|describe)\b",
+        full_lower,
+    ):
+        failures.append("must allow a free-text answer")
+
+    return NoviceQuestionContractVerdict(
+        passed=not failures,
+        failures=tuple(failures),
+    )
+
+
+def _first_sentence(text: str) -> str:
+    match = re.search(r"[^.!?\n]+[.!?]", text)
+    return match.group(0).strip() if match else ""
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(phrase.casefold())}(?!\w)", text) is not None
+
+
+def _count_primary_decision_prompts(first_sentence_lower: str) -> int:
+    if not first_sentence_lower:
+        return 0
+    wh_count = sum(
+        1
+        for word in ("what", "which", "who", "when", "where", "why", "how")
+        if _contains_phrase(first_sentence_lower, word)
+    )
+    if wh_count:
+        return wh_count
+    return sum(
+        1
+        for word in ("should", "do you", "does this", "is this", "are these")
+        if _contains_phrase(first_sentence_lower, word)
+    )
+
+
+def _numbered_choices(text: str) -> tuple[str, ...]:
+    return tuple(match.group(2).strip() for match in _CHOICE_LINE_RE.finditer(text))
+
+
+def _recommended_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip().casefold().startswith("recommended"):
+            return line.strip()
+    return ""
 
 
 class InterviewPerspective(StrEnum):
@@ -920,6 +1047,7 @@ class InterviewEngine:
                 f"## Persona Lens: {persona} — {role}\n"
                 "Propose ONE clarifying question through this persona's lens, "
                 "aimed at the single ambiguity dimension you judge weakest.\n\n"
+                f"{NOVICE_FRIENDLY_QUESTION_CONTRACT}\n"
                 "Respond ONLY with JSON, no other text:\n"
                 '{"question": "string", "target_dimension": "goal_clarity" | '
                 '"constraint_clarity" | "success_criteria_clarity" | '
@@ -1171,6 +1299,8 @@ class InterviewEngine:
                 f"This is {round_info}. Your ONLY job is to ask questions that reduce ambiguity.\n\n"
                 f"Initial context: {prompt_initial_context}\n"
             )
+
+        dynamic_header += f"\n\n{NOVICE_FRIENDLY_QUESTION_CONTRACT}"
 
         # Answer prefix hints — always present so the question generator
         # can interpret enriched answers regardless of brownfield status.
